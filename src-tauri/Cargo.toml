@@ -26,6 +26,14 @@ system-fonts = ["dbx-core/system-fonts"]
 
 [build-dependencies]
 tauri-build = { version = "2.5.6", features = [] }
+# Build-graph workaround (not used by build.rs itself):
+# schemars 0.8.x (pulled in by tauri-build, with `preserve_order` on) aliases
+# `indexmap::IndexMap<K, V>` without naming the hasher. indexmap 1.x only has a
+# default `S = RandomState` when its `std` feature is on, and schemars declares
+# it with default-features = false. With nothing else in the host/build graph
+# enabling `std`, windows-gnu release builds fail with E0107 on schemars.
+# Declaring `std` here unions the feature back in for the whole build graph.
+indexmap = { version = "1.9.3", features = ["std"] }
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

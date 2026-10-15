@@ -167,6 +167,7 @@ import { buildViewDdl } from "@/lib/table/viewDdl";
 import { formatSqlForDisplay, sqlFormatDialectForDbType } from "@/lib/sql/sqlFormatter";
 import { getTableStructureCapabilities } from "@/lib/table/tableStructureCapabilities";
 import { connectionObjectTreeNodeSchema, connectionObjectTreeQuerySchema, connectionTableSqlSchema, connectionUsesDatabaseObjectTreeMode, effectiveDatabaseTypeForConnection, tableStructureDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
+import { supportsAutoDatabaseSwitch } from "@/lib/sql/autoDatabaseSwitch";
 import { isObjectCacheInvalidationError } from "@/lib/metadata/objectCacheInvalidationError";
 import { hasTreeNodeDatabaseContext } from "@/lib/sidebar/treeNodeContext";
 import {
@@ -5683,6 +5684,14 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
       icon: RefreshCw,
       shortcut: shortcutRefresh,
     });
+    // 「自动切库」库→表索引的手动刷新入口：仅连接态且 MySQL 系方言时显示。
+    if (isConnected.value && node.connectionId && supportsAutoDatabaseSwitch(effectiveDatabaseTypeForConnection(connectionStore.getConfig(node.connectionId)) ?? connectionStore.getConfig(node.connectionId)?.db_type)) {
+      items.push({
+        label: t("contextMenu.refreshTableIndex"),
+        action: refreshTableDatabaseIndex,
+        icon: RefreshCw,
+      });
+    }
     const visibleFilterMenu = sidebarConnectionVisibleFilterMenu({
       canConfigureVisibleDatabases: canConfigureVisibleDatabases.value,
       canConfigureVisibleSchemas: canConfigureVisibleSchemas.value,
@@ -6913,6 +6922,15 @@ function openPrimaryVisibleFilter(node: TreeNode) {
     return;
   }
   openVisibleDatabasesDialog();
+}
+
+/** 手动刷新「自动切库」库→表索引：全量重拉所有可见库的表清单。 */
+async function refreshTableDatabaseIndex() {
+  const connectionId = activeNode.value.connectionId;
+  if (!connectionId) return;
+  toast(t("contextMenu.refreshTableIndexStarted"), 3000);
+  await connectionStore.refreshTableDatabaseIndex(connectionId);
+  toast(t("contextMenu.refreshTableIndexDone"), 3000);
 }
 
 function openVisibleNacosNamespacesDialog() {

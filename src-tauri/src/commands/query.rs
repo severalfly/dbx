@@ -531,6 +531,14 @@ pub async fn analyze_sql_references(
 }
 
 #[tauri::command]
+pub async fn extract_sql_table_refs(
+    sql: String,
+    database_type: Option<String>,
+) -> Result<dbx_core::table_ref_extract::ExtractTableRefsResult, String> {
+    dbx_core::table_ref_extract::extract_table_refs(&sql, database_type.as_deref())
+}
+
+#[tauri::command]
 pub fn find_statement_at_cursor(
     sql: String,
     cursor_pos: usize,

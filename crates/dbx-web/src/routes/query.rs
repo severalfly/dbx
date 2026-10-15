@@ -94,6 +94,13 @@ pub struct AnalyzeSqlReferencesRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExtractSqlTableRefsRequest {
+    pub sql: String,
+    pub database_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AnalyzeEditableQueryRequest {
     pub sql: String,
 }
@@ -793,6 +800,12 @@ pub async fn analyze_sql_references(
     Json(req): Json<AnalyzeSqlReferencesRequest>,
 ) -> Result<Json<dbx_core::sql_analysis::SqlReferenceAnalysis>, AppError> {
     dbx_core::sql_analysis::analyze_sql_references(&req.sql, req.dialect.as_deref()).map(Json).map_err(AppError::from)
+}
+
+pub async fn extract_sql_table_refs(
+    Json(req): Json<ExtractSqlTableRefsRequest>,
+) -> Result<Json<dbx_core::table_ref_extract::ExtractTableRefsResult>, AppError> {
+    dbx_core::table_ref_extract::extract_table_refs(&req.sql, req.database_type.as_deref()).map(Json).map_err(AppError::from)
 }
 
 pub async fn find_statement_at_cursor(Json(req): Json<FindStatementAtCursorRequest>) -> Json<String> {

@@ -20,6 +20,13 @@ import { classifyRedisCommandSafety } from "@/lib/redis/redisCommandSafety";
 import { isRedisCommentLine } from "@/lib/redis/redisCommandTokenizer";
 import { isDangerousSolrRequest } from "@/lib/solr/solrRequestRisk";
 import { isSqlExecutionSnapshot, resolveExecutableSql, type SqlExecutionOverride, type SqlExecutionSnapshot } from "@/lib/sql/sqlExecutionTarget";
+import {
+  decideAutoDatabaseSwitch,
+  supportsAutoDatabaseSwitch,
+  tableNameFromNotFoundError,
+  type AutoDatabaseSwitchDecision,
+  type ExtractSqlTableRefsResult,
+} from "@/lib/sql/autoDatabaseSwitch";
 import { isElasticsearchRestRequestText, parseElasticsearchRestRequestTarget, splitSqlStatementRanges, sqlStatementParameterOptionsForCompatibility } from "@/lib/sql/sqlStatementRanges";
 import { extractSqlParameterDescriptors, type SqlParameterDescriptor, type SqlParameterSyntax } from "@/lib/sql/sqlParameters";
 import { expandSqlVariables } from "@/lib/sql/sqlVariables";
@@ -42,6 +49,8 @@ interface SqlExecutionOptions {
   editorViewportRequestId?: number;
   /** Tab that owns this execution request; resolved once, never re-read from the global active tab. */
   tabId?: string;
+  /** 「自动切库」：仅本次执行改用该库，不改页签的当前库。 */
+  databaseOverride?: string;
 }
 
 /**
@@ -188,6 +197,8 @@ export function useSqlExecution(deps: {
   const pendingDangerEditorViewportRequestId = ref<number | undefined>();
   const pendingDangerTabId = ref<string | undefined>();
   const pendingSqlParameterTabId = ref<string | undefined>();
+  /** 「自动切库」决定暂存：跨参数/危险确认对话框传递，执行或取消时清空。 */
+  const pendingDatabaseOverride = ref<string | undefined>();
   let pendingSqlParameterContinuation: ((sql: string, sourceOffset?: number) => Promise<void> | void) | undefined;
 
   function cancelEditorViewportRequest(editorViewportRequestId?: number) {
@@ -218,6 +229,57 @@ export function useSqlExecution(deps: {
       return undefined;
     }
     return { tabId: tab.id, connection: resolveExecutionConnection(tabId) };
+  }
+
+  /**
+   * 「自动切库」执行前判定：目标表不在当前库时，决定本次执行是否切换到正确的库。
+   * 仅 MySQL 系方言；事务中（autoCommit=false）、DDL、USE 不参与；索引缺失或有歧义时不动。
+   */
+  async function resolveAutoDatabaseSwitch(sql: string, context: SqlExecutionContext, tab: QueryTab): Promise<AutoDatabaseSwitchDecision | undefined> {
+    const databaseType = effectiveDatabaseTypeForConnection(context.connection) ?? context.connection?.db_type;
+    if (tab.mode !== "query" || !supportsAutoDatabaseSwitch(databaseType)) return undefined;
+    const transactionActive = tab.autoCommit === false;
+    // 未选库（tab.database 为空，连接级执行）同样参与判定：任何唯一命中都视为「不在当前库」。
+    if (!tab.connectionId || transactionActive) return undefined;
+    let extracted: ExtractSqlTableRefsResult;
+    try {
+      extracted = await api.extractSqlTableRefs(sql, databaseType);
+    } catch {
+      return undefined; // 解析失败按原样执行（解析器覆盖不了的语法不应阻塞执行）
+    }
+    if (!extracted.statements.length) return undefined;
+    // 预取所有裸表的索引命中，决策函数保持同步纯逻辑。
+    const bareTables = [...new Set(extracted.statements.flatMap((statement) => statement.tables.filter((ref) => !ref.database).map((ref) => ref.table.toLowerCase())))];
+    const hitMap = new Map<string, string[]>();
+    const connectionId = tab.connectionId;
+    await Promise.all(bareTables.map(async (table) => {
+      hitMap.set(table, await connectionStore.databasesContainingTableForSwitch(connectionId, table));
+    }));
+    return decideAutoDatabaseSwitch({
+      statements: extracted.statements,
+      currentDatabase: tab.database ?? "",
+      transactionActive,
+      lookup: (table) => hitMap.get(table.toLowerCase()) ?? [],
+    });
+  }
+
+  /** 「自动切库」错误兜底：执行报「表不存在」且索引中唯一他库有该表时，提示一键切库重试。 */
+  async function suggestAutoDatabaseSwitchRetry(sql: string, tabId: string, tab: QueryTab, connection: ConnectionConfig | undefined, failure: { error?: unknown; rows?: unknown[][] }) {
+    const databaseType = effectiveDatabaseTypeForConnection(connection) ?? connection?.db_type;
+    if (!supportsAutoDatabaseSwitch(databaseType)) return;
+    if (!tab.connectionId || tab.autoCommit === false) return;
+    const rawError = failure.error;
+    const message = typeof rawError === "string" ? rawError : rawError && typeof rawError === "object" && "message" in rawError && typeof rawError.message === "string" ? rawError.message : String(failure.rows?.[0]?.[0] ?? rawError ?? "");
+    const table = tableNameFromNotFoundError(message);
+    if (!table) return;
+    const currentDatabase = (tab.database ?? "").toLowerCase();
+    const hits = (await connectionStore.databasesContainingTableForSwitch(tab.connectionId, table)).filter((database) => database.toLowerCase() !== currentDatabase);
+    if (hits.length !== 1) return;
+    const database = hits[0]!;
+    toast(t("editor.autoDbSwitchRetryHint", { table, database }), 8000, {
+      label: t("editor.autoDbSwitchRetryAction"),
+      onClick: () => void doExecute(sql, undefined, { tabId, databaseOverride: database }),
+    });
   }
 
   async function resolvedExecutableSql(source: SqlExecutionOverride | undefined, context: SqlExecutionContext): Promise<{ sql: string; sourceOffset?: number; editorViewportRequestId?: number }> {
@@ -258,6 +320,18 @@ export function useSqlExecution(deps: {
       cancelEditorViewportRequest(editorViewportRequestId);
       return;
     }
+    // 「自动切库」：目标表不在当前库时，本次执行切换到正确的库（不改页签库名）。
+    const autoSwitch = await resolveAutoDatabaseSwitch(sql, context, tab);
+    if (autoSwitch?.action === "abort") {
+      toast(t("editor.autoDbSwitchCrossBatch"), 4000);
+      cancelEditorViewportRequest(editorViewportRequestId);
+      return;
+    }
+    if (autoSwitch?.action === "switch") {
+      executionOptions.databaseOverride = autoSwitch.database;
+      toast(t("editor.autoDbSwitchExecuted", { database: autoSwitch.database }), 3000);
+    }
+    pendingDatabaseOverride.value = executionOptions.databaseOverride;
     if (supportsSqlTemplateParameters(context.connection, sql) && prepareSqlParameterDialog(sql, sourceOffset, executionOptions)) {
       return;
     }
@@ -308,6 +382,7 @@ export function useSqlExecution(deps: {
         pendingOpenInNewResultTab.value = options.openInNewResultTab === true;
         pendingDangerEditorViewportRequestId.value = options.editorViewportRequestId;
         pendingDangerTabId.value = context.tabId;
+        pendingDatabaseOverride.value = options.databaseOverride;
         suppressDangerConfirm.value = false;
         showDangerDialog.value = true;
         return;
@@ -338,6 +413,7 @@ export function useSqlExecution(deps: {
       pendingOpenInNewResultTab.value = options.openInNewResultTab === true;
       pendingDangerEditorViewportRequestId.value = options.editorViewportRequestId;
       pendingDangerTabId.value = context.tabId;
+      pendingDatabaseOverride.value = options.databaseOverride;
       suppressDangerConfirm.value = false;
       showDangerDialog.value = true;
     } else {
@@ -437,6 +513,7 @@ export function useSqlExecution(deps: {
       ...(isRedis ? { skipRedisSafetyCheck: deps.blockDangerousRedisCommands?.value === false } : {}),
       ...(sourceOffset !== undefined ? { sourceOffset } : {}),
       ...(options.openInNewResultTab ? { openInNewResultTab: true } : {}),
+      ...(options.databaseOverride ? { databaseOverride: options.databaseOverride } : {}),
       ...(options.editorViewportRequestId !== undefined ? { onExecutionStarted: () => deps.onExecutionStarted?.(options.editorViewportRequestId!) } : {}),
     });
     if (producedResult === false) {
@@ -462,6 +539,10 @@ export function useSqlExecution(deps: {
     const elapsed = Date.now() - start;
     const failure = firstQueryExecutionError(tab);
     const success = !failure;
+    // 「自动切库」错误兜底：报「表不存在」且唯一他库收录该表时，提示一键切库重试。
+    if (failure && !options.databaseOverride) {
+      void suggestAutoDatabaseSwitchRetry(sql, executionTabId, tab, executionConnection, failure);
+    }
     historyStore.add({
       connection_id: tab.connectionId,
       connection_name: connName,
@@ -876,12 +957,14 @@ export function useSqlExecution(deps: {
     const openInNewResultTab = pendingOpenInNewResultTab.value;
     const editorViewportRequestId = pendingDangerEditorViewportRequestId.value;
     const tabId = pendingDangerTabId.value;
+    const databaseOverride = pendingDatabaseOverride.value;
     pendingDangerSql.value = "";
     pendingDangerSourceOffset.value = undefined;
     pendingDangerKind.value = "sql";
     pendingOpenInNewResultTab.value = false;
     pendingDangerEditorViewportRequestId.value = undefined;
     pendingDangerTabId.value = undefined;
+    pendingDatabaseOverride.value = undefined;
     if (suppressDangerConfirm.value && kind === "sql") {
       settingsStore.updateEditorSettings({ confirmDangerousSqlExecution: false });
     }
@@ -895,13 +978,14 @@ export function useSqlExecution(deps: {
       cancelEditorViewportRequest(editorViewportRequestId);
       return;
     }
-    await doExecute(sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, tabId: tab.id });
+    await doExecute(sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, tabId: tab.id, databaseOverride });
   }
 
   async function onSqlParametersConfirm(sql: string) {
     const openInNewResultTab = pendingOpenInNewResultTab.value;
     const editorViewportRequestId = pendingSqlParameterEditorViewportRequestId.value;
     const tabId = pendingSqlParameterTabId.value;
+    const databaseOverride = pendingDatabaseOverride.value;
     showSqlParameterDialog.value = false;
     sqlParameterSourceSql.value = "";
     sqlParameterNames.value = [];
@@ -922,7 +1006,8 @@ export function useSqlExecution(deps: {
     if (!context) {
       return;
     }
-    await continueExecute(context, sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, tabId: context.tabId });
+    // 不在这里清空 pendingDatabaseOverride：continueExecute 可能再弹危险确认框，仍需透传。
+    await continueExecute(context, sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, tabId: context.tabId, databaseOverride });
   }
 
   watch(showSqlParameterDialog, (open) => {
@@ -937,6 +1022,7 @@ export function useSqlExecution(deps: {
     pendingSqlParameterEditorViewportRequestId.value = undefined;
     pendingSqlParameterTabId.value = undefined;
     pendingSqlParameterContinuation = undefined;
+    pendingDatabaseOverride.value = undefined;
     cancelEditorViewportRequest(editorViewportRequestId);
   });
 
@@ -949,6 +1035,7 @@ export function useSqlExecution(deps: {
     pendingOpenInNewResultTab.value = false;
     pendingDangerEditorViewportRequestId.value = undefined;
     pendingDangerTabId.value = undefined;
+    pendingDatabaseOverride.value = undefined;
     suppressDangerConfirm.value = false;
     cancelEditorViewportRequest(editorViewportRequestId);
   });

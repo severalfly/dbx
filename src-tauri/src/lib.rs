@@ -2063,6 +2063,7 @@ pub fn run() {
             commands::query::commit_manual_transaction,
             commands::query::rollback_manual_transaction,
             commands::query::analyze_sql_references,
+            commands::query::extract_sql_table_refs,
             commands::query::find_statement_at_cursor,
             commands::query::prepare_query_pagination_execution_plan,
             commands::query::build_sorted_query_sql,

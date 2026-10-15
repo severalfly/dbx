@@ -23,6 +23,7 @@ pub mod sql_error_position;
 pub mod sql_parser;
 pub mod sql_risk;
 pub mod sqlserver_temporal;
+pub mod table_ref_extract;
 pub mod table_structure_sql;
 pub mod tdsql_mysql;
 pub mod value_literals;

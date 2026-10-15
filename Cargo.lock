@@ -2062,6 +2062,7 @@ dependencies = [
  "futures",
  "grep",
  "ignore",
+ "indexmap 1.9.3",
  "libloading 0.8.9",
  "log",
  "minisign-verify",

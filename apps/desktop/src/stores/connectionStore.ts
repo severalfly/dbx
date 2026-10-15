@@ -156,6 +156,17 @@ import {
 } from "@/lib/table/tableTree";
 import { hasTreeNodeDatabaseContext, normalizeCataloglessDatabaseNodes, treeNodeSchemaCachePrefix } from "@/lib/sidebar/treeNodeContext";
 import { decodeSchemaTreeCache, decodeTableSearchIndexManifest, encodeSchemaTreeCache, encodeTableSearchIndexManifest, type TableSearchIndexManifestEntry } from "@/lib/metadata/schemaTreeCache";
+import {
+  createTableDatabaseIndexState,
+  databasesContainingTable,
+  decodeTableDatabaseIndex,
+  encodeTableDatabaseIndex,
+  indexHasTable,
+  mergeTablesIntoIndex,
+  TABLE_DATABASE_INDEX_CACHE_VERSION,
+  type TableDatabaseIndexState,
+} from "@/lib/metadata/tableDatabaseIndex";
+import { supportsAutoDatabaseSwitch } from "@/lib/sql/autoDatabaseSwitch";
 import { sortSidebarTreeChildrenByNameKeepingTableVGroups, sortSidebarTreeChildrenForParent } from "@/lib/sidebar/sidebarNodeOrdering";
 import { connectionSupportsDatabaseUserAdmin } from "@/lib/database/databaseUserAdmin";
 import { getTableMetadataCapabilities } from "@/lib/table/tableMetadataCapabilities";
@@ -1357,6 +1368,9 @@ export const useConnectionStore = defineStore("connection", () => {
     for (const key of connectionPrewarmInFlight.keys()) {
       if (key.startsWith(prefix)) connectionPrewarmInFlight.delete(key);
     }
+    // 「自动切库」索引的 10 分钟定时刷新随连接生命周期结束
+    // （断开/离线/取消连接都会走到这里）。
+    stopTableDatabaseIndexAutoRefresh(connectionId);
   }
 
   function connectionPrewarmKey(connectionId: string, target: { database?: string; catalog?: string; clientSessionId?: string }) {
@@ -2420,10 +2434,189 @@ export const useConnectionStore = defineStore("connection", () => {
   }
 
   function listTablesWithOptionalTableNameFilter(connectionId: string, database: string, schema: string, filter?: string, limit?: number, offset?: number, objectTypes?: DatabaseObjectTreeKind[], catalog?: string, tableNameFilter?: TableNameFilter) {
-    if (tableNameFilter) return api.listTables(connectionId, database, schema, filter, limit, offset, objectTypes, catalog, tableNameFilter);
-    if (catalog) return api.listTables(connectionId, database, schema, filter, limit, offset, objectTypes, catalog);
-    if (objectTypes) return api.listTables(connectionId, database, schema, filter, limit, offset, objectTypes);
-    return api.listTables(connectionId, database, schema, filter, limit, offset);
+    const result = tableNameFilter
+      ? api.listTables(connectionId, database, schema, filter, limit, offset, objectTypes, catalog, tableNameFilter)
+      : catalog
+        ? api.listTables(connectionId, database, schema, filter, limit, offset, objectTypes, catalog)
+        : objectTypes
+          ? api.listTables(connectionId, database, schema, filter, limit, offset, objectTypes)
+          : api.listTables(connectionId, database, schema, filter, limit, offset);
+    return Promise.resolve(result).then((page) => {
+      // 表列表是「自动切库」反向索引的数据源：分页/搜索结果做增量 union，
+      // 不做 complete 替换（最后一页不等于全量）。方言门控在 record 内部完成
+      // （PG 等 schema 模式直接早退），这里不能按 schema 空串过滤——
+      // MySQL 系的 querySchema 就是 database 名本身，按空串过滤会把它们全漏掉。
+      if (page.length > 0) {
+        recordTablesForDatabaseIndex(connectionId, database, page.map((table) => table.name), false);
+      }
+      return page;
+    });
+  }
+
+  // --- 库→表反向索引（自动切库） ------------------------------------------
+  // 按连接持久化 database → tables 映射（本地 SQLite schema_cache），
+  // 执行 SQL 前判断目标表是否在当前库之外。索引只是提示，允许过期——
+  // 执行报「表不存在」时有错误驱动的兜底提示。
+  const tableDatabaseIndexByConnection = new Map<string, TableDatabaseIndexState>();
+  const tableDatabaseIndexLoading = new Map<string, Promise<TableDatabaseIndexState>>();
+  const tableDatabaseIndexPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const TABLE_DATABASE_INDEX_PERSIST_DEBOUNCE_MS = 2_000;
+
+  function tableDatabaseIndexCacheKey(connectionId: string): string {
+    return schemaCacheKey(connectionId, TABLE_DATABASE_INDEX_CACHE_VERSION);
+  }
+
+  function connectionSupportsTableDatabaseIndex(connectionId: string): boolean {
+    const config = getConfig(connectionId);
+    return supportsAutoDatabaseSwitch(effectiveDatabaseTypeForConnection(config) ?? config?.db_type);
+  }
+
+  async function ensureTableDatabaseIndexLoaded(connectionId: string): Promise<TableDatabaseIndexState> {
+    const existing = tableDatabaseIndexByConnection.get(connectionId);
+    if (existing) return existing;
+    const loading = tableDatabaseIndexLoading.get(connectionId);
+    if (loading) return loading;
+    const load = (async () => {
+      const decoded = decodeTableDatabaseIndex(await api.loadSchemaCache<unknown>(tableDatabaseIndexCacheKey(connectionId)).catch(() => null));
+      const state = decoded ?? createTableDatabaseIndexState();
+      tableDatabaseIndexByConnection.set(connectionId, state);
+      // 用侧边栏搜索索引（既有版本攒下的全量 per-scope 表清单）预热，
+      // 否则索引只有本次运行加载过的库，首次使用大概率落空。
+      try {
+        const manifest = await loadSidebarTableSearchIndexManifest();
+        for (const scope of manifest) {
+          if (scope.connectionId !== connectionId || scope.schema) continue;
+          const entries = await readSidebarTableSearchIndexCache(scope.cacheKey, connectionId);
+          if (entries && entries.length > 0) {
+            mergeTablesIntoIndex(state, scope.database, entries.map((entry) => entry.name), true);
+          }
+        }
+      } catch {
+        // 预热失败不影响主流程（索引靠后续增量合并补齐）
+      }
+      return state;
+    })();
+    tableDatabaseIndexLoading.set(connectionId, load);
+    try {
+      return await load;
+    } finally {
+      if (tableDatabaseIndexLoading.get(connectionId) === load) tableDatabaseIndexLoading.delete(connectionId);
+    }
+  }
+
+  function scheduleTableDatabaseIndexPersist(connectionId: string) {
+    const existing = tableDatabaseIndexPersistTimers.get(connectionId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      tableDatabaseIndexPersistTimers.delete(connectionId);
+      const state = tableDatabaseIndexByConnection.get(connectionId);
+      if (!state) return;
+      void api.saveSchemaCache(tableDatabaseIndexCacheKey(connectionId), encodeTableDatabaseIndex(state)).catch(() => undefined);
+    }, TABLE_DATABASE_INDEX_PERSIST_DEBOUNCE_MS);
+    tableDatabaseIndexPersistTimers.set(connectionId, timer);
+  }
+
+  function recordTablesForDatabaseIndex(connectionId: string, database: string, tableNames: readonly string[], complete: boolean) {
+    if (!database || (!complete && tableNames.length === 0)) return;
+    if (!connectionSupportsTableDatabaseIndex(connectionId)) return;
+    void ensureTableDatabaseIndexLoaded(connectionId)
+      .then((state) => {
+        if (mergeTablesIntoIndex(state, database, tableNames, complete)) {
+          scheduleTableDatabaseIndexPersist(connectionId);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  /** 查找包含指定表的库（自动切库判定用），返回库原名（含当前库）。 */
+  async function databasesContainingTableForSwitch(connectionId: string, table: string): Promise<string[]> {
+    if (!connectionSupportsTableDatabaseIndex(connectionId)) return [];
+    const state = await ensureTableDatabaseIndexLoaded(connectionId).catch(() => null);
+    return state ? databasesContainingTable(state, table) : [];
+  }
+
+  // --- 连接成功后自动预热库→表索引 -----------------------------------------
+  // 免去「必须先手动展开每个库」的前置步骤：后台串行分页拉取所有可见库的
+  // 全量表清单写入反向索引。已 complete 的库跳过（增量合并或上轮预热已收录），
+  // 单库失败（权限等）跳过，断连即中止；不并发、每库之间让出事件循环。
+  // force: 忽略 complete 标记全量重拉（定时刷新 / 手动刷新用）。
+  const tableDatabaseIndexWarmupInFlight = new Map<string, Promise<void>>();
+  const TABLE_DATABASE_INDEX_REFRESH_INTERVAL_MS = 10 * 60_000;
+  const tableDatabaseIndexRefreshTimers = new Map<string, ReturnType<typeof setInterval>>();
+
+  function stopTableDatabaseIndexAutoRefresh(connectionId: string) {
+    const existing = tableDatabaseIndexRefreshTimers.get(connectionId);
+    if (existing) {
+      clearInterval(existing);
+      tableDatabaseIndexRefreshTimers.delete(connectionId);
+    }
+  }
+
+  function startTableDatabaseIndexAutoRefresh(connectionId: string) {
+    stopTableDatabaseIndexAutoRefresh(connectionId);
+    if (!connectionSupportsTableDatabaseIndex(connectionId)) return;
+    const timer = setInterval(() => {
+      if (!connectedIds.value.has(connectionId)) {
+        stopTableDatabaseIndexAutoRefresh(connectionId);
+        return;
+      }
+      void warmTableDatabaseIndexOnConnect(connectionId, { force: true });
+    }, TABLE_DATABASE_INDEX_REFRESH_INTERVAL_MS);
+    tableDatabaseIndexRefreshTimers.set(connectionId, timer);
+  }
+
+  function warmTableDatabaseIndexOnConnect(connectionId: string, options?: { force?: boolean }): Promise<void> {
+    if (!connectionSupportsTableDatabaseIndex(connectionId)) return Promise.resolve();
+    const existingWarmup = tableDatabaseIndexWarmupInFlight.get(connectionId);
+    if (existingWarmup) return existingWarmup;
+    const force = options?.force === true;
+    const task: Promise<void> = (async () => {
+      const config = getConfig(connectionId);
+      if (!config) return;
+      const state = await ensureTableDatabaseIndexLoaded(connectionId);
+      const databases = await withMetadataLoadTimeout(connectionId, api.listDatabases(connectionId), "databases").catch(() => null);
+      if (!databases) return;
+      const names = filterDatabaseNamesForConnection(databases.map((database) => database.name), config);
+      const pageSize = sidebarObjectGroupPageSize();
+      for (const database of names) {
+        if (!connectedIds.value.has(connectionId)) return;
+        if (!force && state.get(database.toLowerCase())?.complete) continue;
+        const querySchema = connectionObjectTreeQuerySchema(config, database);
+        const tableNames: string[] = [];
+        try {
+          for (let offset = 0; ; offset += pageSize) {
+            if (!connectedIds.value.has(connectionId)) return;
+            const page = await api.listTables(connectionId, database, querySchema, undefined, pageSize, offset);
+            tableNames.push(...page.map((table) => table.name));
+            if (page.length < pageSize) break;
+          }
+        } catch {
+          continue;
+        }
+        if (mergeTablesIntoIndex(state, database, tableNames, true)) {
+          scheduleTableDatabaseIndexPersist(connectionId);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    })();
+    const tracked = task.finally(() => {
+      if (tableDatabaseIndexWarmupInFlight.get(connectionId) === tracked) tableDatabaseIndexWarmupInFlight.delete(connectionId);
+    });
+    tableDatabaseIndexWarmupInFlight.set(connectionId, tracked);
+    void tracked.catch(() => undefined);
+    startTableDatabaseIndexAutoRefresh(connectionId);
+    return tracked;
+  }
+
+  /** 手动刷新「自动切库」库→表索引（右键菜单触发），返回完成 Promise。 */
+  function refreshTableDatabaseIndex(connectionId: string): Promise<void> {
+    return warmTableDatabaseIndexOnConnect(connectionId, { force: true });
+  }
+
+  /** 索引中该库是否已收录指定表（同步，仅在索引已加载后可用）。 */
+  function tableDatabaseIndexContainsTable(connectionId: string, database: string, table: string): boolean {
+    const state = tableDatabaseIndexByConnection.get(connectionId);
+    return state ? indexHasTable(state, database, table) : false;
   }
 
   function metadataListDriverProfile(connectionId?: string): string | undefined {
@@ -2981,6 +3174,12 @@ export const useConnectionStore = defineStore("connection", () => {
     }
     const normalizedChildren = sortSidebarTreeChildrenForParent(targetNode, childrenWithLinkedServers, config?.db_type);
     setChildren(targetNode, targetNode.type === "connection" && targetNode.connectionId ? withSavedSqlRoot(targetNode.connectionId, normalizedChildren, targetNode) : normalizedChildren);
+    // 缓存命中同样喂「自动切库」索引：树从持久化缓存恢复时不走 listTables，
+    // 不补这一手的话索引永远拿不到这批表。
+    if (targetNode.connectionId && targetNode.database) {
+      const tableNames = normalizedChildren.filter((child) => child.type === "table" || child.type === "view" || child.type === "materialized_view").map((child) => child.label);
+      recordTablesForDatabaseIndex(targetNode.connectionId, targetNode.database, tableNames, false);
+    }
     targetNode.isExpanded = true;
     logMetadataLoadTrace(metadataTraceLogger, trace, "cache-hit", {
       cacheStatus: decoded.isStale ? "stale" : "hit",
@@ -3360,6 +3559,10 @@ export const useConnectionStore = defineStore("connection", () => {
     if (!persisted || !sidebarTableSearchIndexGenerationIsCurrent(connectionId, cacheKey, connectionGeneration, scopeGeneration)) return [];
     setSidebarTableSearchIndexMemoryCache(cacheKey, deduped);
     await registerSidebarTableSearchIndexScope(parent, cacheKey);
+    // 全量表列表：complete 替换「自动切库」反向索引中该库的表集合。
+    if (!parent.schema) {
+      recordTablesForDatabaseIndex(connectionId, parent.database, deduped.map((entry) => entry.name), true);
+    }
     return deduped;
   }
 
@@ -4503,6 +4706,9 @@ export const useConnectionStore = defineStore("connection", () => {
         // Compatibility modes warm asynchronously; the QueryEditor watcher and the
         // backend's own A-mode/EXISTS validation make a cold map safe.
         void refreshConnectionDatabaseModes(id, { ...config, id });
+        // 后台预热「自动切库」库→表索引：拉取所有可见库的全量表清单，
+        // 之后执行裸表 SQL 时无需先手动展开各个库即可判定切库。
+        void warmTableDatabaseIndexOnConnect(id);
       }
       if (id !== config.id) markSuccessfulLocalConnectionAttempt(config.id, localAttempt);
       markSuccessfulLocalConnectionAttempt(id, localAttempt);
@@ -4790,6 +4996,10 @@ export const useConnectionStore = defineStore("connection", () => {
         void refreshConnectedDatabaseInfo(connectionId, config);
         await refreshConnectionIdentifierQuote(connectionId, config);
         void refreshConnectionDatabaseModes(connectionId, config);
+        // 与 connect() 路径一致：后台预热「自动切库」库→表索引。
+        // 侧边栏展开/执行 SQL 触发的重连都走 ensureConnected，不挂这里
+        // 预热永远不会启动（in-flight 去重，重复触发无副作用）。
+        void warmTableDatabaseIndexOnConnect(connectionId);
       }
       markSuccessfulLocalConnectionAttempt(connectionId, localAttempt);
       markConnectionHealthChecked(connectionId);
@@ -9926,6 +10136,8 @@ export const useConnectionStore = defineStore("connection", () => {
     connectedIds.value.add(normalized.id);
     markConnectionHealthChecked(normalized.id);
     clearConnectionError(normalized.id);
+    // 临时连接同样预热「自动切库」索引（内部有方言门控与 in-flight 去重）。
+    void warmTableDatabaseIndexOnConnect(normalized.id);
   }
 
   function cancelTreeNodeLoad(nodeId: string): void {
@@ -10155,6 +10367,9 @@ export const useConnectionStore = defineStore("connection", () => {
     refreshSidebarTableSearch,
     loadSidebarTableSearchIndex,
     loadSidebarTableSearchIndexScopes,
+    databasesContainingTableForSwitch,
+    refreshTableDatabaseIndex,
+    tableDatabaseIndexContainsTable,
     refreshSidebarTableSearchIndex,
     createConnectionGroup(name: string, parentGroupId?: string | null) {
       const result = createGroupOp(sidebarLayout.value, name, parentGroupId);
