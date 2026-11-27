@@ -1499,4 +1499,46 @@ describe("queryStore multi-statement errors", () => {
     await expect(store.setActiveResultRun(importedId!, tab.resultRuns![0]!.id)).resolves.toBe(true);
     expect(tab.result?.rows).toEqual([[1]]);
   });
+  it("captures and pins the displayed result with a single toggle", async () => {
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const store = useQueryStore();
+    const tabId = store.createTab("mysql-1", "app", "Query");
+    const tab = store.tabs.find((item) => item.id === tabId)!;
+    tab.sql = "select 1";
+    tab.result = { columns: ["value"], rows: [[1]], affected_rows: 0, execution_time_ms: 1 };
+    expect(tab.resultRuns ?? []).toHaveLength(0);
+
+    expect(store.toggleCurrentResultPinned(tabId)).toBe(true);
+    expect(tab.resultRuns).toHaveLength(1);
+    expect(tab.resultRuns![0]!.pinned).toBe(true);
+    expect(tab.activeResultRunId).toBe(tab.resultRuns![0]!.id);
+
+    expect(store.toggleCurrentResultPinned(tabId)).toBe(false);
+    expect(tab.resultRuns![0]!.pinned).toBeUndefined();
+  });
+
+  it("keeps a pinned result across the next query instead of overwriting it", async () => {
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const store = useQueryStore();
+    const tabId = store.createTab("mysql-1", "app", "Query");
+    const tab = store.tabs.find((item) => item.id === tabId)!;
+    tab.sql = "select 1";
+    tab.result = { columns: ["value"], rows: [[1]], affected_rows: 0, execution_time_ms: 1 };
+    store.toggleCurrentResultPinned(tabId);
+    const pinnedId = tab.activeResultRunId!;
+
+    mocks.executeMulti.mockResolvedValueOnce([{ columns: ["value"], rows: [[2]], affected_rows: 0, execution_time_ms: 1 }]);
+    await store.executeCurrentSql("SELECT 2");
+
+    const pinnedRun = tab.resultRuns!.find((run) => run.id === pinnedId)!;
+    // Inactive run payloads are evicted to the disk cache; the run itself must survive.
+    expect(pinnedRun).toBeDefined();
+    expect(pinnedRun.pinned).toBe(true);
+    const activeRun = tab.resultRuns!.find((run) => run.id === tab.activeResultRunId)!;
+    expect(activeRun.id).not.toBe(pinnedId);
+    expect(activeRun.pinned).toBeUndefined();
+    expect(tab.result?.rows).toEqual([[2]]);
+    await expect(store.setActiveResultRun(tabId, pinnedId)).resolves.toBe(true);
+    expect(tab.result?.rows).toEqual([[1]]);
+  });
 });

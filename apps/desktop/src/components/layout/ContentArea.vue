@@ -552,7 +552,8 @@ watch(
 );
 const resultArchiveExporting = ref(false);
 const canExportResultArchive = computed(() => props.activeTab.mode === "query" && (!!props.activeTab.result || !!props.activeTab.results?.length || !!props.activeTab.resultRuns?.length));
-const resultAutoSave = computed(() => props.activeTab.resultAutoSave === true);
+/** 当前显示的结果是否已固定（结果区图钉按钮的状态） */
+const currentResultPinned = computed(() => !!resultRuns.value.find((run) => run.active)?.pinned);
 const activeResultRunItem = computed(() => resultRuns.value.find((run) => run.active));
 const resultRunRenameOpen = ref(false);
 const resultRunRenameId = ref<string | null>(null);
@@ -1324,13 +1325,11 @@ async function selectResultRun(runId: string) {
 }
 
 /**
- * 点击结果标签：切换显示的同时固定该结果（issue #9975）。
- * 未固定的结果会被下一次普通查询复用/覆盖，点击后固定即可保留下来。
+ * 点击结果标签只切换显示，不再隐式固定。
+ * 固定必须走图钉按钮或右键菜单；未固定的结果会被下一次普通查询复用/覆盖。
  */
 async function selectResultRunFromTab(runId: string) {
-  if (!(await selectResultRun(runId))) return;
-  const run = resultRuns.value.find((item) => item.id === runId);
-  if (run && !run.pinned) toggleResultRunPinned(runId);
+  await selectResultRun(runId);
 }
 
 async function focusResultRunByIndex(index: number) {
@@ -1356,9 +1355,10 @@ function onResultRunTabKeydown(event: KeyboardEvent, currentIndex: number) {
   void focusResultRunByIndex(targetIndex);
 }
 
-function toggleResultAutoSave() {
-  const enabled = queryStore.toggleResultAutoSave(props.activeTab.id);
-  toast(t(enabled ? "tabs.autoKeepResultsEnabled" : "tabs.autoKeepResultsDisabled"), 2500);
+/** 固定/取消固定当前结果：只影响这一个结果，其余临时结果仍会被后续查询覆盖。 */
+function toggleCurrentResultPinned() {
+  const pinned = queryStore.toggleCurrentResultPinned(props.activeTab.id);
+  toast(t(pinned ? "tabs.currentResultPinned" : "tabs.currentResultUnpinned"), 2500);
 }
 
 function selectResultItem(item: (typeof visibleResultItems.value)[number]) {
@@ -1728,13 +1728,13 @@ defineExpose({
                 variant="ghost"
                 size="icon"
                 class="h-6 w-7 shrink-0"
-                :class="resultAutoSave ? 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary' : 'text-muted-foreground hover:bg-accent hover:text-foreground'"
-                :title="resultAutoSave ? t('tabs.autoKeepResultsEnabled') : t('tabs.autoKeepResults')"
-                :aria-label="resultAutoSave ? t('tabs.autoKeepResultsEnabled') : t('tabs.autoKeepResults')"
-                :aria-pressed="resultAutoSave"
-                @click="toggleResultAutoSave"
+                :class="currentResultPinned ? 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary' : 'text-muted-foreground hover:bg-accent hover:text-foreground'"
+                :title="currentResultPinned ? t('tabs.unpinCurrentResult') : t('tabs.pinCurrentResult')"
+                :aria-label="currentResultPinned ? t('tabs.unpinCurrentResult') : t('tabs.pinCurrentResult')"
+                :aria-pressed="currentResultPinned"
+                @click="toggleCurrentResultPinned"
               >
-                <Pin class="h-3.5 w-3.5" :class="{ 'fill-current': resultAutoSave }" />
+                <Pin class="h-3.5 w-3.5" :class="{ 'fill-current': currentResultPinned }" />
               </Button>
               <Button v-if="canCloseQueryResult" variant="ghost" size="icon" class="h-6 w-7 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground" :title="t('tabs.closeResult')" :aria-label="t('tabs.closeResult')" @click="closeCurrentQueryResult">
                 <X class="h-3.5 w-3.5" />
@@ -1756,6 +1756,16 @@ defineExpose({
                         >
                           <button
                             type="button"
+                            class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+                            :title="run.pinned ? t('tabs.unpinResultRun') : t('tabs.pinResultRun')"
+                            :aria-label="run.pinned ? t('tabs.unpinResultRun') : t('tabs.pinResultRun')"
+                            :aria-pressed="run.pinned === true"
+                            @click.stop.prevent="toggleResultRunPinned(run.id)"
+                          >
+                            <Pin class="h-3 w-3" :class="run.pinned ? 'fill-current text-primary' : 'text-muted-foreground/60'" />
+                          </button>
+                          <button
+                            type="button"
                             role="tab"
                             data-result-run-tab
                             :tabindex="run.active ? 0 : -1"
@@ -1765,7 +1775,6 @@ defineExpose({
                             @click="selectResultRunFromTab(run.id)"
                             @keydown="onResultRunTabKeydown($event, runIndex)"
                           >
-                            <Pin v-if="run.pinned" class="h-3 w-3 shrink-0 fill-current text-primary" />
                             {{ run.title || run.sourceLabel || t("tabs.runN", { n: run.sequence }) }}
                           </button>
                           <button

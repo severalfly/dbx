@@ -1934,6 +1934,23 @@ export const useQueryStore = defineStore("query", () => {
     return run.pinned === true;
   }
 
+  /**
+   * Pin / unpin the result currently displayed in a query tab.
+   * A plain query result has no result run yet; capture it into a pinned run
+   * first, so "keep this one result" works without turning on Auto keep
+   * (which would keep every future run).
+   */
+  function toggleCurrentResultPinned(id: string): boolean {
+    const tab = tabs.value.find((item) => item.id === id);
+    if (!tab || tab.mode !== "query") return false;
+    if (!tab.activeResultRunId) {
+      if (!tab.result) return false;
+      captureDisplayedResultRun(tab, tab.resultBaseSql ?? tab.lastExecutedSql ?? tab.sql, Date.now(), { pinned: true });
+      return true;
+    }
+    return toggleResultRunPinned(id, tab.activeResultRunId) === true;
+  }
+
   function renameResultRun(id: string, runId: string, title: string): boolean {
     const trimmed = title.trim();
     if (!trimmed) return false;
@@ -2148,6 +2165,7 @@ export const useQueryStore = defineStore("query", () => {
     title?: string;
     multiDbExecution?: MultiDbResultRunExecution;
     persist?: boolean;
+    pinned?: boolean;
   };
 
   function captureDisplayedResultRun(tab: QueryTab, sql: string, createdAt = Date.now(), options: ResultRunCaptureOptions = {}) {
@@ -2204,6 +2222,7 @@ export const useQueryStore = defineStore("query", () => {
       mongoEditTarget: tab.mongoEditTarget,
       tableMeta: tab.tableMeta,
       multiDbExecution: options.multiDbExecution,
+      ...(options.pinned ? { pinned: true } : {}),
     };
     if (options.persist !== false) void persistResultRun(tab, run);
     tab.resultRuns = [...(tab.resultRuns ?? []), run];
@@ -6670,7 +6689,7 @@ export const useQueryStore = defineStore("query", () => {
     let captureResultRun = openInNewResultTab || captureAutoSavedResultRun;
     let resultRunToRestore: string | undefined;
     let reuseResultRun = false;
-    if (!captureResultRun && tab.mode === "query" && !tab.resultAutoSave && tab.activeResultRunId) {
+    if (!captureResultRun && tab.mode === "query" && tab.activeResultRunId) {
       const activeRun = tab.resultRuns?.find((run) => run.id === tab.activeResultRunId);
       if (activeRun?.pinned) {
         const reusableRun = tab.resultRuns?.find((run) => !run.pinned);
@@ -9397,6 +9416,7 @@ export const useQueryStore = defineStore("query", () => {
     toggleResultAutoSave,
     setActiveResultRun,
     toggleResultRunPinned,
+    toggleCurrentResultPinned,
     renameResultRun,
     unpinAllResultRuns,
     closeOtherResultRuns,
