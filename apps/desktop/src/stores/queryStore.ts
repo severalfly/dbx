@@ -1,6 +1,16 @@
 import { createQueryRequestTiming } from "@/lib/queryRequestTiming";
 import { UPDATE_RESTORE_KEY, assertUpdateAllowsInteraction } from "@/lib/app/updatePreparation";
 import { defineStore } from "pinia";
+
+/**
+ * App-level hook set by App.vue: schedule a debounced auto-save after SQL
+ * content changes. Kept at module scope (not store state) so it is never
+ * wrapped in a reactive proxy and does not create an import cycle.
+ */
+let sqlAutoSaveHook: ((tabId: string) => void) | null = null;
+export function setSqlAutoSaveHook(fn: ((tabId: string) => void) | null) {
+  sqlAutoSaveHook = fn;
+}
 import { isRedisMonitorCommand, startRedisMonitor } from "@/lib/redis/redisMonitor";
 import { uuid } from "@/lib/common/utils";
 import { computed, markRaw, nextTick, onScopeDispose, reactive, ref, toRaw, watch } from "vue";
@@ -5038,6 +5048,7 @@ export const useQueryStore = defineStore("query", () => {
     if (tab) {
       tab.sql = sql;
       queueSavedSqlEditorPositionPersist(tab);
+      sqlAutoSaveHook?.(id);
     }
   }
 

@@ -21,7 +21,7 @@ import DetachedTabHeader from "@/components/layout/DetachedTabHeader.vue";
 import WelcomeScreen from "@/components/layout/WelcomeScreen.vue";
 import type { ConfigTab } from "@/components/connection/ConnectionDialog.vue";
 import { useConnectionStore } from "@/stores/connectionStore";
-import { useQueryStore } from "@/stores/queryStore";
+import { useQueryStore, setSqlAutoSaveHook } from "@/stores/queryStore";
 import { useSqlExecutionDangerStore } from "@/stores/sqlExecutionDangerStore";
 import type { MultiDbExecutionContext } from "@/composables/useMultiDbExecution";
 import type { MultiDbExecutionTarget } from "@/types/sqlExecution";
@@ -67,6 +67,7 @@ import { useCloseActionPrompt, type AppCloseAction, type AppCloseRequestOptions 
 import { disposeAllSqlServerActivityTraces } from "@/lib/sqlserver/sqlServerActivityTraceRuntime";
 import { useVisibilityChange } from "@/composables/useVisibilityChange";
 import { useExternalSqlFileChanges } from "@/composables/useExternalSqlFileChanges";
+import { createSqlAutoSaveScheduler } from "@/lib/sql/externalSqlAutoSave";
 import { useWebDavAutoUpload } from "@/composables/useWebDavAutoUpload";
 import { useScheduledDatabaseBackups } from "@/composables/useScheduledDatabaseBackups";
 import { shouldDrawDesktopWindowFrame } from "@/composables/useWindowControls";
@@ -798,6 +799,48 @@ const externalSqlFileChanges = useExternalSqlFileChanges({
   reportError: (message) => toast(message, 5000),
 });
 const externalSqlFilePrompt = externalSqlFileChanges.pendingPrompt;
+
+/**
+ * Auto-save SQL files that were opened from disk: after a short pause in
+ * typing, write the current content back to the same path. Tabs without an
+ * external path (unsaved new files / saved-SQL library entries) are untouched.
+ * If the file changed on disk meanwhile, the backend returns a conflict and we
+ * leave the tab dirty so the manual save flow can show its conflict dialog.
+ */
+const externalSqlAutoSave = createSqlAutoSaveScheduler(async (tabId) => {
+  const tab = queryStore.tabs.find((candidate) => candidate.id === tabId);
+  if (!tab?.externalSqlPath || !isTauriRuntime() || !queryStore.isTabDirty(tab)) return;
+  // formattedSqlForSave may write formatted SQL back into the tab; suppress the
+  // hook while saving so that internal update does not schedule another save.
+  let content = tab.sql;
+  setSqlAutoSaveHook(null);
+  try {
+    content = await formattedSqlForSave(tab);
+  } finally {
+    setSqlAutoSaveHook(sqlAutoSaveHookForApp);
+  }
+  const snapshotAtWrite = tab.sql;
+  try {
+    const result = await api.writeExternalSqlFile(tab.externalSqlPath, content, {
+      expectedContentHash: tab.externalSqlFileVersion?.contentHash,
+    });
+    if (result.kind !== "written") return;
+    // A newer edit arrived while the write was in flight: leave the tab dirty,
+    // that edit already scheduled its own save.
+    if (tab.sql !== snapshotAtWrite) return;
+    rememberExternalSqlFileTarget(tab.externalSqlPath, { connectionId: tab.connectionId, database: tab.database, catalog: tab.catalog, schema: tab.schema });
+    queryStore.markExternalSqlFileSaved(tab.id, result.version);
+    externalSqlAutoSave.cancel(tabId);
+  } catch (error) {
+    console.warn("[dbx] auto-save external SQL file failed", error);
+  }
+}, 1500);
+const sqlAutoSaveHookForApp = (tabId: string) => externalSqlAutoSave.schedule(tabId);
+setSqlAutoSaveHook(sqlAutoSaveHookForApp);
+onUnmounted(() => {
+  setSqlAutoSaveHook(null);
+  externalSqlAutoSave.cancelAll();
+});
 
 const activeConnection = computed(() => {
   const tab = activeTab.value;
@@ -2054,6 +2097,7 @@ async function writeExternalSqlTab(tab: QueryTab, options: { closeAfterSave?: bo
     if (result.kind !== "written") return "retry";
     rememberExternalSqlFileTarget(tab.externalSqlPath, { connectionId: tab.connectionId, database: tab.database, catalog: tab.catalog, schema: tab.schema });
     queryStore.markExternalSqlFileSaved(tab.id, result.version);
+    externalSqlAutoSave.cancel(tab.id);
     toast(t("savedSql.saved"), 2000);
     if (options.closeAfterSave) queryStore.closeTab(tab.id, { force: true });
     return "saved";
