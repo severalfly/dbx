@@ -175,6 +175,21 @@ pub fn build_query_pagination_execution_plan(
         return plan;
     }
 
+    // MySQL-compatible servers (including proxies such as MyCat) reject a
+    // derived table that carries its own LIMIT. The generic pagination
+    // wrapper would turn "SELECT ... LIMIT 100" into
+    // "SELECT * FROM (SELECT ... LIMIT 100) dbx_page LIMIT 100 OFFSET 0",
+    // sending two LIMIT clauses and producing a 1064 syntax error at the
+    // user's own LIMIT. When the user already bounded the query, honour it
+    // verbatim and let the grid paginate the bounded result client-side.
+    if matches!(options.database_type, Some(DatabaseType::Mysql))
+        && pagination_strategy(options.database_type, PaginationContext::UserQuery) == TablePaginationStrategy::LimitOffset
+        && has_top_level_limit(&options.query_base_sql)
+    {
+        plan.sql_to_execute = options.sql.clone();
+        return plan;
+    }
+
     if sql_server_cte {
         return plan;
     }
@@ -6062,5 +6077,55 @@ WHERE u.id = picked.id;
     #[test]
     fn union_query_is_not_treated_as_dedup() {
         assert_eq!(dedup_projection_count_without_order_by("SELECT a FROM t1 UNION SELECT b FROM t2"), None);
+    }
+}
+
+#[cfg(test)]
+mod mysql_explicit_limit_tests {
+    use super::*;
+
+    fn plan(sql: &str, offset: usize, database_type: Option<DatabaseType>) -> QueryPaginationExecutionPlan {
+        build_query_pagination_execution_plan(QueryPaginationExecutionPlanOptions {
+            sql: sql.to_string(),
+            query_base_sql: sql.to_string(),
+            database_type,
+            pagination: QueryPagination { limit: 100, offset, session_id: None },
+            use_agent_cursor: false,
+            first_page_uses_actual_sql: false,
+        })
+    }
+
+    #[test]
+    fn mysql_user_limit_is_never_wrapped_into_a_second_limit() {
+        for (sql, offset) in [
+            ("SELECT * FROM orders LIMIT 100", 0usize),
+            ("SELECT * FROM orders LIMIT 100", 100),
+            ("SELECT DISTINCT a, b FROM orders LIMIT 100", 0),
+            ("SELECT * FROM orders LIMIT 500", 0),
+            ("SELECT * FROM orders LIMIT 100 OFFSET 100", 0),
+        ] {
+            let result = plan(sql, offset, Some(DatabaseType::Mysql));
+            assert_eq!(result.sql_to_execute, sql, "user LIMIT must be executed verbatim: {sql}");
+            assert!(result.page_sql.is_none(), "no second LIMIT wrapper for {sql}");
+            assert!(result.page_limit.is_none(), "no server-side page limit for {sql}");
+            assert!(result.page_offset.is_none(), "no server-side page offset for {sql}");
+            assert!(result.count_sql.is_some(), "bounded result still needs a count query: {sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_limit_inside_a_subquery_still_gets_outer_pagination() {
+        let result = plan("SELECT * FROM (SELECT * FROM orders LIMIT 100) t", 0, Some(DatabaseType::Mysql));
+        assert!(result.page_sql.is_some(), "only a nested LIMIT is not a user top-level bound");
+        assert_eq!(result.page_limit, Some(100));
+        assert!(result.sql_to_execute.contains("LIMIT 100"));
+    }
+
+    #[test]
+    fn other_limit_offset_dialects_keep_existing_pagination_behaviour() {
+        let result = plan("SELECT * FROM orders LIMIT 100", 100, Some(DatabaseType::Postgres));
+        assert!(result.page_sql.is_some(), "Postgres still wraps for a non-zero offset");
+        assert_eq!(result.page_limit, Some(100));
+        assert_eq!(result.page_offset, Some(100));
     }
 }
