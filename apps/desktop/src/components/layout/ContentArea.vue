@@ -11,6 +11,7 @@ import { batchSqlRecoveryState, type BatchSqlRecoveryAction } from "@/lib/query/
 import type { CSSProperties } from "vue";
 import { useI18n } from "vue-i18n";
 import { provideTabUiState } from "@/lib/tabs/tabUiState";
+import { filterResultRuns, type ResultRunListEntry } from "@/lib/tabs/resultRunList";
 import {
   Check,
   CheckSquare2,
@@ -561,6 +562,29 @@ const resultRunRenameTitle = ref("");
 const activeResultIsLoading = computed(() => !props.activeTab.redisMonitorActive && isActiveResultLoading(props.activeTab));
 const showResultRunTabs = computed(() => resultRuns.value.length > 0 && resultRunDisplayMode.value === "tabs");
 const showResultRunSelector = computed(() => resultRuns.value.length > 0 && resultRunDisplayMode.value === "list");
+const resultRunListOpen = ref(false);
+const resultRunListQuery = ref("");
+const resultRunListItems = computed<ResultRunListEntry[]>(() => {
+  const sourceRuns = props.activeTab.resultRuns ?? [];
+  return resultRuns.value.map((run) => {
+    const source = sourceRuns.find((item) => item.id === run.id);
+    return {
+      id: run.id,
+      title: run.title || run.sourceLabel || t("tabs.runN", { n: run.sequence }),
+      sourceLabel: run.sourceLabel,
+      sequence: run.sequence,
+      active: run.active,
+      pinned: run.pinned,
+      sql: source?.sql ?? "",
+    };
+  });
+});
+const filteredResultRunListItems = computed(() => filterResultRuns(resultRunListItems.value, resultRunListQuery.value));
+async function chooseResultRunFromList(runId: string) {
+  resultRunListOpen.value = false;
+  resultRunListQuery.value = "";
+  await selectResultRunFromTab(runId);
+}
 const canCloseQueryResult = computed(() => props.activeTab.mode === "query" && !props.activeTab.isExecuting && !props.activeTab.activeResultRunId && (!!props.activeTab.result || !!props.activeTab.results?.length || props.activeTab.resultEvicted === true));
 
 function updateResultTabsAfterRender() {
@@ -1741,7 +1765,37 @@ defineExpose({
               </Button>
               <template v-if="resultRuns.length > 0 || visibleResultItems.length > 0">
                 <span class="mx-1 h-4 w-px shrink-0 bg-border" />
-                <div v-if="showResultRunTabs" data-result-run-tabs-region class="relative min-w-0 flex-1 self-stretch">
+                <Popover v-if="resultRuns.length > 0" v-model:open="resultRunListOpen">
+                  <PopoverTrigger as-child>
+                    <Button variant="ghost" size="sm" class="h-6 shrink-0 gap-1 px-1.5 text-xs" :title="t('tabs.allResults', { count: resultRuns.length })" :aria-label="t('tabs.allResults', { count: resultRuns.length })">
+                      <Rows3 class="h-3.5 w-3.5 shrink-0" />
+                      <span class="tabular-nums">{{ resultRuns.length }}</span>
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" :collision-padding="8" class="w-96 max-h-[var(--reka-popover-content-available-height)] max-w-[calc(100vw-2rem)] gap-1 p-1">
+                    <div class="border-b px-2 py-1.5 text-xs font-semibold">{{ t("tabs.resultRuns") }} ({{ resultRuns.length }})</div>
+                    <Input v-model="resultRunListQuery" class="m-1 h-7 w-[calc(100%-0.5rem)] text-xs" :placeholder="t('tabs.searchResults')" :aria-label="t('tabs.searchResults')" />
+                    <div class="min-h-0 max-h-80 overflow-y-auto overscroll-contain" :aria-label="t('tabs.resultRuns')">
+                      <button
+                        v-for="run in filteredResultRunListItems"
+                        :key="run.id"
+                        type="button"
+                        class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+                        :class="run.active ? 'bg-accent/60 font-medium' : ''"
+                        @click="chooseResultRunFromList(run.id)"
+                      >
+                        <Check class="h-3.5 w-3.5 shrink-0" :class="{ invisible: !run.active }" />
+                        <Pin v-if="run.pinned" class="h-3 w-3 shrink-0 fill-current text-primary" />
+                        <span class="min-w-0 flex-1">
+                          <span class="block truncate font-medium">{{ run.title }}</span>
+                          <span v-if="run.sql" class="block truncate text-muted-foreground">{{ run.sql }}</span>
+                        </span>
+                      </button>
+                      <p v-if="!filteredResultRunListItems.length" role="status" class="p-4 text-center text-xs text-muted-foreground">{{ t("tabs.noMatchingResults") }}</p>
+                    </div>
+                  </PopoverContent>
+                </Popover>
+                <div v-if="showResultRunTabs" data-result-run-tabs-region class="relative min-w-0 flex-1 self-stretch" :style="{ flexGrow: 3 }">
                   <div v-if="hasResultTabOverflow" class="result-tab-scrollbar" :class="{ 'result-tab-scrollbar--dragging': isResultTabsScrollbarDragging }" @pointerdown="startResultTabsScrollbarDrag">
                     <div class="result-tab-scrollbar__thumb" :style="resultTabsScrollbarThumbStyle" />
                   </div>
@@ -1822,7 +1876,7 @@ defineExpose({
                 </div>
                 <div v-else-if="resultRuns.length > 0" class="min-w-0 flex-1" />
                 <span v-if="resultRuns.length > 0 && visibleResultItems.length > 0" class="mx-1 h-4 w-px shrink-0 bg-border" />
-                <ResultSetNavigator v-if="visibleResultItems.length > 0" :key="`${activeTab.id}:${activeTab.activeResultRunId ?? 'current'}`" :items="visibleResultItems" :active-index="activeTab.activeResultIndex ?? 0" :active="activeOutputView === 'result'" @select="selectResultItem" />
+                <ResultSetNavigator v-if="visibleResultItems.length > 0" class="min-w-0 max-w-[38%] shrink-0" :style="{ flexGrow: 0, flexBasis: 'auto' }" :key="`${activeTab.id}:${activeTab.activeResultRunId ?? 'current'}`" :items="visibleResultItems" :active-index="activeTab.activeResultIndex ?? 0" :active="activeOutputView === 'result'" @select="selectResultItem" />
               </template>
               <div class="ml-auto flex shrink-0 items-center gap-1">
                 <Popover v-if="activeOutputView === 'result' && activeTab.result && hasTabularResult && !activeElasticsearchJsonResponse" v-model:open="dataGridViewOptionsOpen">
