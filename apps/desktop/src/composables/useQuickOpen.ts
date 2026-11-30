@@ -302,6 +302,12 @@ export function useQuickOpen(options: UseQuickOpenOptions = {}) {
 
   // --- Content search mode (global search of local SQL/text file contents) ---
   const contentMode = ref(false);
+  const sqlFilesOnly = ref(false);
+  function setSqlFilesOnly(enabled: boolean): void {
+    if (sqlFilesOnly.value === enabled) return;
+    sqlFilesOnly.value = enabled;
+    selectedIndex.value = 0;
+  }
   const contentSearching = ref(false);
   const contentItems = ref<MatchedItem[]>([]);
   let contentSearchGeneration = 0;
@@ -386,6 +392,7 @@ export function useQuickOpen(options: UseQuickOpenOptions = {}) {
   function setContentMode(enabled: boolean): void {
     if (contentMode.value === enabled) return;
     contentMode.value = enabled;
+    if (enabled) sqlFilesOnly.value = false;
     selectedIndex.value = 0;
     if (enabled) {
       const query = searchQuery.value.trim();
@@ -931,8 +938,11 @@ export function useQuickOpen(options: UseQuickOpenOptions = {}) {
 
   const filteredItems = computed((): MatchedItem[] => {
     if (!searchQuery.value.trim()) {
-      // Show all tree items plus a limited set of recent SQL library files and external SQL files
-      return [...allItems.value, ...sqlLibraryRecentItems.value, ...sqlFileRecentItems.value, ...(extraItems?.value ?? [])].map((item) => ({
+      // SQL-file-only mode lists every SQL library file and every file in the configured SQL folders.
+      const initial = sqlFilesOnly.value
+        ? [...sqlLibraryAllItems.value, ...sqlFileItems.value]
+        : [...allItems.value, ...sqlLibraryRecentItems.value, ...sqlFileRecentItems.value, ...(extraItems?.value ?? [])];
+      return initial.map((item) => ({
         ...item,
         matchScore: Infinity,
         matchIndices: [],
@@ -943,7 +953,10 @@ export function useQuickOpen(options: UseQuickOpenOptions = {}) {
 
     const seen = new Set<string>();
     // When searching, include ALL SQL library files and external SQL files
-    for (const item of [...allItems.value, ...sqlLibraryAllItems.value, ...sqlFileItems.value, ...remoteItems.value, ...(extraItems?.value ?? [])]) {
+    const pool = sqlFilesOnly.value
+      ? [...sqlLibraryAllItems.value, ...sqlFileItems.value]
+      : [...allItems.value, ...sqlLibraryAllItems.value, ...sqlFileItems.value, ...remoteItems.value, ...(extraItems?.value ?? [])];
+    for (const item of pool) {
       const key = quickOpenItemKey(item);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1078,6 +1091,8 @@ export function useQuickOpen(options: UseQuickOpenOptions = {}) {
     contentGroups,
     contentSelectedItem,
     setContentMode,
+    sqlFilesOnly,
+    setSqlFilesOnly,
     selectNext,
     selectPrevious,
     resetSelection,

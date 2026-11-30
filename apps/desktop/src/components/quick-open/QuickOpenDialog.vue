@@ -16,6 +16,8 @@ const props = defineProps<{
   open: boolean;
   /** When true, start in content (full-text) search mode on open. */
   initialContentMode?: boolean;
+  /** When true, list only SQL library files and files from the SQL file folders. */
+  initialSqlFilesOnly?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -28,7 +30,7 @@ const { t } = useI18n();
 // list refresh is driven by dbx:plugins-changed / focus / locale change, with a fallback refresh when the dialog opens.
 const pluginPalette = usePluginCommandPalette();
 const { toast } = useToast();
-const { searchQuery, filteredItems, selectedIndex, selectedItem, selectNext, selectPrevious, setQuery, loadExternalSqlFiles, loadPluginWorkbenches, contentMode, contentGroups, contentSelectedItem, contentSearching, setContentMode } = useQuickOpen({ extraItems: pluginPalette.items });
+const { searchQuery, filteredItems, selectedIndex, selectedItem, selectNext, selectPrevious, setQuery, loadExternalSqlFiles, loadPluginWorkbenches, contentMode, contentGroups, contentSelectedItem, contentSearching, setContentMode, sqlFilesOnly, setSqlFilesOnly } = useQuickOpen({ extraItems: pluginPalette.items });
 const inputRef = ref<HTMLInputElement | null>(null);
 const listRef = ref<HTMLElement | null>(null);
 const settingsStore = useSettingsStore();
@@ -238,6 +240,7 @@ watch(
     if (newOpen) {
       setQuery("");
       setContentMode(props.initialContentMode === true);
+      setSqlFilesOnly(props.initialSqlFilesOnly === true);
       searchSettingsOpen.value = false;
       refreshSearchSettings();
       // Fallback refresh of the plugin command list on open (regular refresh is event-driven via dbx:plugins-changed).
@@ -262,6 +265,13 @@ watch(
   },
 );
 
+watch(
+  () => props.initialSqlFilesOnly,
+  (enabled) => {
+    if (props.open) setSqlFilesOnly(enabled === true);
+  },
+);
+
 // Keep the highlighted row in view when keyboard navigation moves the selection.
 watch(selectedIndex, async () => {
   await nextTick();
@@ -282,17 +292,17 @@ watch(selectedIndex, async () => {
             ref="inputRef"
             v-model="searchQuery"
             type="text"
-            :placeholder="contentMode ? t('quickOpen.contentPlaceholder') : t('quickOpen.placeholder')"
+            :placeholder="contentMode ? t('quickOpen.contentPlaceholder') : sqlFilesOnly ? t('quickOpen.sqlFilesOnlyPlaceholder') : t('quickOpen.placeholder')"
             class="flex-1 border-0 bg-transparent p-0 placeholder:text-muted-foreground focus-visible:ring-0 focus-visible:outline-none"
             @keydown="handleKeyDown"
           />
           <div class="flex items-center gap-1 shrink-0">
             <!-- Object/file ⇄ file content mode toggle -->
             <div class="flex items-center rounded-md bg-muted p-0.5 text-muted-foreground">
-              <button class="flex h-7 w-7 items-center justify-center rounded" :class="contentMode ? 'hover:bg-muted-foreground/10' : 'bg-background text-foreground shadow-sm'" :title="t('quickOpen.modeObjects')" @click="setContentMode(false)">
+              <button class="flex h-7 w-7 items-center justify-center rounded" :class="contentMode ? 'hover:bg-muted-foreground/10' : 'bg-background text-foreground shadow-sm'" :title="t('quickOpen.modeObjects')" @click="setContentMode(false); setSqlFilesOnly(false)">
                 <FileCode class="h-4 w-4" />
               </button>
-              <button class="flex h-7 w-7 items-center justify-center rounded" :class="contentMode ? 'bg-background text-foreground shadow-sm' : 'hover:bg-muted-foreground/10'" :title="t('quickOpen.modeContent')" @click="setContentMode(true)">
+              <button class="flex h-7 w-7 items-center justify-center rounded" :class="contentMode ? 'bg-background text-foreground shadow-sm' : 'hover:bg-muted-foreground/10'" :title="t('quickOpen.modeContent')" @click="setContentMode(true); setSqlFilesOnly(false)">
                 <Search class="h-4 w-4" />
               </button>
             </div>

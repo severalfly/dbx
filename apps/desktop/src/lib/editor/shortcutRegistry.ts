@@ -47,6 +47,8 @@ export type ShortcutActionId =
   | "focusSearch"
   | "quickOpen"
   | "globalSearch"
+  | "openSqlFiles"
+  | "globalFileSearch"
   | "toggleAiPanel"
   | "navigateTabHistoryBack"
   | "navigateTabHistoryForward"
@@ -426,6 +428,18 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     labelKey: "settings.shortcutGlobalSearch",
     scope: "global",
     defaultShortcut: "Mod+Alt+F",
+  },
+  {
+    id: "openSqlFiles",
+    labelKey: "settings.shortcutOpenSqlFiles",
+    scope: "global",
+    defaultShortcut: "Mod+O",
+  },
+  {
+    id: "globalFileSearch",
+    labelKey: "settings.shortcutGlobalFileSearch",
+    scope: "global",
+    defaultShortcut: "Mod+Shift+F",
   },
   {
     id: "toggleAiPanel",

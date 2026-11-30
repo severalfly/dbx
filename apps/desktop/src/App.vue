@@ -120,6 +120,8 @@ import {
   isOpenSettingsShortcut,
   isQuickOpenShortcut,
   isGlobalSearchShortcut,
+  isOpenSqlFilesShortcut,
+  isGlobalFileSearchShortcut,
   isResetZoomShortcut,
   isRefreshDataShortcut,
   isSaveShortcut,
@@ -397,6 +399,7 @@ const showPluginCenter = computed(() => pluginCenterTabOpen.value && pluginCente
 const showSettingsPage = computed(() => Boolean(settingsPageTabOpen.value && settingsStore.settingsPageActive));
 const showQuickOpen = ref(false);
 const quickOpenForceContent = ref(false);
+const quickOpenSqlFilesOnly = ref(false);
 const showTabSwitcher = ref(false);
 const tabSwitcherIndex = ref(0);
 const agentDriverUpdateCount = ref(0);
@@ -3572,6 +3575,7 @@ function handleGlobalSearchKeydownCapture(e: KeyboardEvent) {
   e.preventDefault();
   e.stopPropagation();
   quickOpenForceContent.value = true;
+  quickOpenSqlFilesOnly.value = false;
   showQuickOpen.value = true;
 }
 
@@ -3742,6 +3746,7 @@ async function handleKeydown(e: KeyboardEvent) {
     e.preventDefault();
     e.stopPropagation();
     quickOpenForceContent.value = false;
+    quickOpenSqlFilesOnly.value = false;
     showQuickOpen.value = true;
     return;
   }
@@ -3749,6 +3754,23 @@ async function handleKeydown(e: KeyboardEvent) {
     e.preventDefault();
     e.stopPropagation();
     quickOpenForceContent.value = true;
+    quickOpenSqlFilesOnly.value = false;
+    showQuickOpen.value = true;
+    return;
+  }
+  if (isOpenSqlFilesShortcut(e, shortcuts)) {
+    e.preventDefault();
+    e.stopPropagation();
+    quickOpenForceContent.value = false;
+    quickOpenSqlFilesOnly.value = true;
+    showQuickOpen.value = true;
+    return;
+  }
+  if (isGlobalFileSearchShortcut(e, shortcuts)) {
+    e.preventDefault();
+    e.stopPropagation();
+    quickOpenForceContent.value = true;
+    quickOpenSqlFilesOnly.value = false;
     showQuickOpen.value = true;
     return;
   }
@@ -4666,7 +4688,7 @@ onUnmounted(() => {
         <ExternalSqlFileChangeDialog :prompt="externalSqlFilePrompt" @decide="externalSqlFileChanges.resolvePrompt" />
         <CloseActionPromptDialog v-if="isDesktop && showCloseActionPrompt" :open="showCloseActionPrompt" @update:open="handleCloseActionPromptOpenChange" @quit="chooseQuit" @minimize="chooseMinimize" />
         <AiRunsClosePromptDialog v-if="isDesktop && showAiRunsClosePrompt" v-model:open="showAiRunsClosePrompt" :count="blockingAiRunCount" @cancel="cancelPendingAppClose" @quit="confirmQuitWithActiveAiRuns" />
-        <QuickOpenDialog :open="showQuickOpen" :initial-content-mode="quickOpenForceContent" @update:open="showQuickOpen = $event" @select="handleQuickOpenSelect" />
+        <QuickOpenDialog :open="showQuickOpen" :initial-content-mode="quickOpenForceContent" :initial-sql-files-only="quickOpenSqlFilesOnly" @update:open="showQuickOpen = $event" @select="handleQuickOpenSelect" />
         <TabSwitcherDialog :open="showTabSwitcher" :tabs="tabSwitcherTabs" :selected-index="tabSwitcherIndex" :shortcut-hint="tabSwitcherShortcutHint" @update:open="handleTabSwitcherOpenChange" @update:selected-index="tabSwitcherIndex = $event" @select="handleTabSwitcherSelect" />
       </div>
       <Teleport to="body">

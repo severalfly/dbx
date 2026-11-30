@@ -3002,6 +3002,7 @@ export default {
   },
   quickOpen: {
     placeholder: "Search connections, databases, tables, SQL files, and other objects...",
+    sqlFilesOnlyPlaceholder: "Search SQL files by name...",
     emptyPlaceholder: "Start typing to search",
     noResults: "No results found",
     results: "results",
@@ -8477,6 +8478,8 @@ export default {
     shortcutFocusSearch: "Focus current view search",
     shortcutQuickOpen: "Quick open (search all database objects)",
     shortcutGlobalSearch: "Global file content search",
+    shortcutOpenSqlFiles: "Open SQL files (file picker)",
+    shortcutGlobalFileSearch: "Search SQL file contents",
     shortcutNavigateTabHistoryBack: "Go back to the previously viewed tab",
     shortcutTabSwitcher: "Tab switcher (hold to show, release to switch)",
     shortcutNavigateTabHistoryForward: "Go forward to the next viewed tab",

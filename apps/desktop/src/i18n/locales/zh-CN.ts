@@ -2914,6 +2914,7 @@ export default withEnglishFallback({
   },
   quickOpen: {
     placeholder: "搜索连接、数据库、表、SQL文件和其他对象...",
+    sqlFilesOnlyPlaceholder: "按名称搜索 SQL 文件...",
     emptyPlaceholder: "开始输入进行搜索",
     noResults: "未找到结果",
     results: "个结果",
@@ -8452,6 +8453,8 @@ export default withEnglishFallback({
     shortcutFocusSearch: "聚焦当前页面搜索",
     shortcutQuickOpen: "快速打开 (搜索所有数据库对象)",
     shortcutGlobalSearch: "全局文件内容搜索",
+    shortcutOpenSqlFiles: "打开 SQL 文件",
+    shortcutGlobalFileSearch: "搜索 SQL 文件内容",
     shortcutNavigateTabHistoryBack: "返回到上一个查看的标签页",
     shortcutTabSwitcher: "标签页切换器（按住显示，松开切换）",
     shortcutNavigateTabHistoryForward: "前进到下一个查看的标签页",
